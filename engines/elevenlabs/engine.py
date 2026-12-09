@@ -75,14 +75,8 @@ class ElevenLabsEngine(TTSEngine):
 
         response = await client.post(url, headers=headers, json=payload)
 
-        if response.status_code >= 400:
-            body_text = response.text[:200]
-            raise RuntimeError(
-                f"ElevenLabs TTS 错误 [{response.status_code}]: {body_text}"
-            )
-
         ext = _FORMAT_TO_EXT.get(self.output_format, "mp3")
-        return response.content, ext
+        return self._binary_audio("ElevenLabs", response), ext
 
     async def close(self) -> None:
         if self._client and not self._client.is_closed:

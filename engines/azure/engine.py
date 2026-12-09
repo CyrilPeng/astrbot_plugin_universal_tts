@@ -110,15 +110,9 @@ class AzureEngine(TTSEngine):
         ssml_body = self._build_ssml(text)
         response = await client.post(url, headers=headers, content=ssml_body)
 
-        if response.status_code >= 400:
-            body_text = response.text[:200]
-            raise RuntimeError(
-                f"Azure TTS 错误 [{response.status_code}]: {body_text}"
-            )
-
         # 从输出格式推断文件扩展名
         ext = _FORMAT_TO_EXT.get(self.output_format, "mp3")
-        return response.content, ext
+        return self._binary_audio("Azure", response), ext
 
     async def close(self) -> None:
         if self._client and not self._client.is_closed:

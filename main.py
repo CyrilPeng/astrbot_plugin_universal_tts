@@ -11,12 +11,14 @@ import time
 import uuid
 from pathlib import Path
 
+import httpx
 import astrbot.api.message_components as Comp
 from astrbot.api import logger, AstrBotConfig
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, register
 
 from .engines import get_engine, TTSEngine
+from .engines.sample_paths import PLUGIN_DATA_DIR, SAMPLE_EXTS, SAMPLE_REL_DIR, resolve_sample
 
 try:
     from astrbot.core.star.session_llm_manager import SessionServiceManager
@@ -53,7 +55,35 @@ _SENSITIVE_FIELD_RE = re.compile(
 )
 
 
+def _export_headers(raw: str) -> str:
+    """默认导出只保留确定无凭据的请求头值，不猜测自定义鉴权头的名称。"""
+    safe = []
+    public_mimes = {"application/json", "application/octet-stream", "audio/mpeg", "audio/wav", "audio/*"}
+    for line in str(raw or "").splitlines():
+        key, sep, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if not sep or not re.fullmatch(r"[A-Za-z0-9-]+", key):
+            continue
+        template = re.fullmatch(r"(?:(?i:Bearer|Basic) +)?\$\{API_KEY\}", value)
+        if template or (key.lower() in {"accept", "content-type"} and value.lower() in public_mimes):
+            safe.append(f"{key}: {value}")
+    return "\n".join(safe)
+
+
+def _credential_scope(url: str) -> tuple:
+    """密钥仅自动沿用至同一 HTTP 源；非 HTTP 或不完整的地址按原值比较。"""
+    try:
+        # 比较与发请求使用同一 URL 解析器，包括主机规范化与默认端口。
+        parsed = httpx.URL(url)
+        if parsed.scheme in {"http", "https"} and parsed.raw_host:
+            return parsed.scheme, parsed.raw_host, parsed.port
+    except (httpx.InvalidURL, ValueError):
+        pass
+    return (url,)
+
+
 DISABLED_ENGINE = "__disabled__"
+CONFIG_CHANGED = "配置已被其他方式修改（例如插件配置表单），请刷新页面后重试"
 
 # ---------------------------------------------------------------------------
 # WebUI 试听 / 样本管理
@@ -70,10 +100,6 @@ PREVIEW_JOB_TTL = 300
 PREVIEW_MAX_JOBS = 20
 # 单个样本文件上限
 SAMPLE_MAX_BYTES = 20 * 1024 * 1024
-# 允许的样本扩展名（与 _conf_schema.json 的 file_types 保持一致）
-SAMPLE_EXTS = {".mp3", ".wav"}
-# 样本文件相对路径前缀（与 AstrBot file 字段的落盘规则一致）
-SAMPLE_REL_DIR = "files/voice_clone_samples"
 
 _AUDIO_MIME = {
     "wav": "audio/wav",
@@ -318,9 +344,12 @@ class UniversalTTSPlugin(Star):
         self.config = config
         self._engine: TTSEngine | None = None
         self._cached_engines: dict[str, TTSEngine] = {}  # instance_name -> engine（同名引擎复用实例）
+        self._engine_change_lock = asyncio.Lock()
+        self._engine_users: dict[int, int] = {}
+        self._retired_engines: set[int] = set()
+        self._routing_before_save: dict | None = None
         self._session_bindings: dict[str, str] = {}  # session_id -> instance_name
         self._runtime_enabled = True
-        self._last_tts_text: dict[str, str] = {}  # session_id -> 最近一次 TTS 文本
         self._tts_audio_text: dict[str, str] = {}  # audio_path -> TTS 文本（用于引用还原）
         self._engine_stats: dict[str, dict] = {}  # instance_name -> 合成统计（内存态，重启清零）
         self._warned_skip_patterns: set[str] = set()  # 已告警过的无效跳过正则
@@ -329,7 +358,7 @@ class UniversalTTSPlugin(Star):
         self._last_temp_cleanup_at = 0.0
         self._temp_dir = Path("data") / "temp" / "universal_tts"
         self._temp_dir.mkdir(parents=True, exist_ok=True)
-        self._data_dir = Path("data") / "plugin_data" / "astrbot_plugin_universal_tts"
+        self._data_dir = PLUGIN_DATA_DIR
         self._bindings_file = self._data_dir / "session_bindings.json"
         self._activity_file = self._data_dir / "session_activity.json"
         self._runtime_state_file = self._data_dir / "runtime_state.json"
@@ -482,7 +511,7 @@ class UniversalTTSPlugin(Star):
         except Exception as e:
             logger.error(f"[UniversalTTS] 保存运行状态失败: {e}")
 
-    async def _persist_config(self) -> None:
+    async def _persist_config(self, *, strict: bool = False) -> None:
         """把运行时对配置的修改写回配置文件。
 
         AstrBotConfig 继承自 dict 且未重写 __setitem__，赋值只改内存，
@@ -498,6 +527,8 @@ class UniversalTTSPlugin(Star):
                 await asyncio.to_thread(save)
         except Exception as e:
             logger.error(f"[UniversalTTS] 保存插件配置失败: {e}")
+            if strict:
+                raise
 
     def _prune_audio_text_cache(self, max_entries: int = 500) -> None:
         """清理音频→文本缓存：丢弃文件已不存在的条目，并把总量限制在 max_entries 内。"""
@@ -647,17 +678,18 @@ class UniversalTTSPlugin(Star):
             if bound_name in self._cached_engines:
                 return self._cached_engines[bound_name]
             # 创建新引擎实例并缓存
-            ec = self._find_engine_config(bound_name)
+            config = self.config if self._routing_before_save is None else self._routing_before_save
+            ec = next((item for item in config.get("engines") or []
+                       if isinstance(item, dict) and str(item.get("instance_name") or "").strip() == bound_name), None)
             if ec:
                 try:
-                    engine = get_engine(ec, self.config)
+                    engine = get_engine(ec, config)
                     self._cached_engines[bound_name] = engine
                     return engine
                 except Exception as e:
                     logger.error(f"[UniversalTTS] 会话绑定引擎创建失败 ({bound_name}): {e}")
-                    # 绑定失效，移除
-                    del self._session_bindings[session_id]
-                    self._save_bindings()
+                    # 配置可能稍后修好，不因一次构造失败而永久取消显式绑定。
+                    return None
             else:
                 # 绑定的引擎已不存在，移除
                 logger.warning(f"[UniversalTTS] 会话绑定的引擎 '{bound_name}' 已不存在，已解除绑定")
@@ -667,63 +699,16 @@ class UniversalTTSPlugin(Star):
 
     async def initialize(self):
         """插件初始化：创建引擎实例"""
-        if not self.config.get("enable", True):
-            logger.info("[UniversalTTS] 插件已禁用，跳过初始化")
-            return
-
-        # 加载会话绑定
+        # 禁用只跳过启动引擎；热启用之前也要恢复暂停、禁音与活跃历史。
         self._load_bindings()
         self._load_activity()
         self._load_runtime_state()
-        self._cleanup_temp_files(force=True)
-
-        # MiMo v2 模板已随官方下线移除，存量实例自动迁移到 v2.5
         await self._migrate_mimo_v2_instances()
-
-        # 获取引擎配置列表
-        engines_config: list[dict] = self.config.get("engines", [])
-        if not engines_config:
-            logger.warning("[UniversalTTS] 未配置任何 TTS 引擎，插件不会生效")
+        if not self.config.get("enable", True):
+            logger.info("[UniversalTTS] 插件已禁用，已恢复会话状态")
             return
-
-        # 根据 active_engine 选择生效的全局引擎
-        active_engine_name = self.config.get("active_engine", "").strip()
-        engine_config = None
-
-        if active_engine_name == DISABLED_ENGINE:
-            logger.info("[UniversalTTS] 已启用，全局默认 TTS 已关闭")
-            if self._session_bindings:
-                logger.info(f"[UniversalTTS] 已加载 {len(self._session_bindings)} 个会话绑定")
-            return
-
-        if active_engine_name:
-            for ec in engines_config:
-                if ec.get("instance_name", "") == active_engine_name:
-                    engine_config = ec
-                    break
-            if engine_config is None:
-                logger.warning(
-                    f"[UniversalTTS] 未找到名为 '{active_engine_name}' 的引擎，将使用第一个"
-                )
-
-        if engine_config is None:
-            engine_config = engines_config[0]
-
-        template_key = engine_config.get("__template_key", "")
-        instance_name = engine_config.get("instance_name", "").strip() or template_key
-
-        try:
-            self._engine = get_engine(engine_config, self.config)
-        except Exception as e:
-            logger.error(
-                f"[UniversalTTS] 创建引擎失败 (类型: {template_key}, 实例: {instance_name}): "
-                f"{type(e).__name__}: {e}"
-            )
-            return
-
-        logger.info(f"[UniversalTTS] 已启用，全局引擎: {instance_name} (类型: {template_key})")
-        if self._session_bindings:
-            logger.info(f"[UniversalTTS] 已加载 {len(self._session_bindings)} 个会话绑定")
+        self._cleanup_temp_files(force=True)
+        await self._reload_engine_instances()
 
     async def _migrate_mimo_v2_instances(self) -> None:
         """把存量的 mimo_v2 引擎实例迁移到 mimo_v2_5。
@@ -879,7 +864,6 @@ class UniversalTTSPlugin(Star):
         # 替换消息链中的文本部分为语音，非文本组件保持原有顺序。
         audio_path_str = str(audio_path)
         self._tts_audio_text[audio_path_str] = full_text
-        self._last_tts_text[session_id] = full_text
         # 记录活跃：成功合成才写，跳过/失败/暂停的不记。
         self._record_activity(session_id, engine.instance_name)
         logger.info(f"[UniversalTTS] 发送语音 ({engine.instance_name}): {full_text[:80]}")
@@ -951,9 +935,6 @@ class UniversalTTSPlugin(Star):
     async def tts_reply_fix(self, event: AstrMessageEvent):
         """修复引用语音消息时因 NapCat 临时文件已被清除而导致 'not a valid file' 报错的问题。
         在 LLM 请求构建之前，将 Reply 链中的 Record 替换为缓存的文本。"""
-        session_id = _get_session_id(event)
-        session_last_text = self._last_tts_text.get(session_id, "")
-
         for comp in event.get_messages():
             if not isinstance(comp, Comp.Reply) or not comp.chain:
                 continue
@@ -961,33 +942,21 @@ class UniversalTTSPlugin(Star):
             modified = False
             for reply_comp in comp.chain:
                 if isinstance(reply_comp, Comp.Record):
-                    # 优先按文件路径匹配，其次使用会话最近一次文本
-                    cached = None
-                    file_path = getattr(reply_comp, "file", "") or getattr(reply_comp, "url", "")
-                    if file_path:
-                        cached = self._tts_audio_text.get(file_path)
-                    if not cached and session_last_text:
-                        cached = session_last_text
-
+                    cached = next((self._tts_audio_text[path] for path in (
+                        getattr(reply_comp, "file", None), getattr(reply_comp, "url", None)
+                    ) if isinstance(path, str) and path in self._tts_audio_text), None)
                     if cached:
                         new_chain.append(Comp.Plain(cached))
-                        logger.debug(
-                            f"[UniversalTTS] 已将引用语音替换为缓存文本: {cached[:30]}..."
-                        )
-                    else:
-                        new_chain.append(Comp.Plain("[语音消息]"))
-                        logger.debug(
-                            "[UniversalTTS] 未找到缓存文本，使用占位符替代引用语音"
-                        )
-                    modified = True
-                else:
-                    new_chain.append(reply_comp)
+                        modified = True
+                        continue
+                new_chain.append(reply_comp)
             if modified:
                 comp.chain = new_chain
 
     def _list_engines(self) -> list[dict]:
-        """获取已配置的引擎列表"""
-        return self.config.get("engines", []) or []
+        """所有按序号操作与展示使用同一份列表，旧配置中的无效项不占序号。"""
+        items = self.config.get("engines")
+        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
 
     def _format_binding_name(self, name: str) -> str:
         """格式化绑定名称。"""
@@ -1021,19 +990,31 @@ class UniversalTTSPlugin(Star):
         name = getattr(engine, "instance_name", "") or "(未知)"
         bucket = self._engine_stats_bucket(name)
         start = time.monotonic()
+        key = id(engine)
+        self._engine_users[key] = self._engine_users.get(key, 0) + 1
         try:
             audio, audio_format = await engine.synthesize(text)
+            if not audio:
+                raise RuntimeError("引擎返回了空音频")
         except Exception as e:
             bucket["fail"] += 1
             bucket["last_error"] = f"{type(e).__name__}: {e}"[:200]
             bucket["last_error_at"] = time.time()
             raise
-        elapsed_ms = int((time.monotonic() - start) * 1000)
-        bucket["success"] += 1
-        bucket["total_ms"] += elapsed_ms
-        bucket["max_ms"] = max(bucket["max_ms"], elapsed_ms)
-        bucket["last_success_at"] = time.time()
-        return audio, audio_format
+        else:
+            elapsed_ms = int((time.monotonic() - start) * 1000)
+            bucket["success"] += 1
+            bucket["total_ms"] += elapsed_ms
+            bucket["max_ms"] = max(bucket["max_ms"], elapsed_ms)
+            bucket["last_success_at"] = time.time()
+            return audio, audio_format
+        finally:
+            self._engine_users[key] -= 1
+            if not self._engine_users[key]:
+                del self._engine_users[key]
+                if key in self._retired_engines:
+                    self._retired_engines.remove(key)
+                    await self._close_engine(engine)
 
     def _engine_stats_summary(self, name: str) -> dict | None:
         bucket = self._engine_stats.get(name)
@@ -1131,11 +1112,10 @@ class UniversalTTSPlugin(Star):
             return
 
         if args == "0":
-            if self._engine:
-                await self._engine.close()
-            self._engine = None
-            self.config["active_engine"] = DISABLED_ENGINE
-            await self._persist_config()
+            error = await self._commit_engine_config({"active_engine": DISABLED_ENGINE})
+            if error:
+                yield event.plain_result(error)
+                return
             logger.info("[UniversalTTS] 已关闭全局默认 TTS")
             yield event.plain_result("已关闭全局默认 TTS。已绑定具体引擎的会话不受影响，使用 /tts_off 可暂停全部会话。")
             return
@@ -1147,19 +1127,11 @@ class UniversalTTSPlugin(Star):
             )
             return
 
-        try:
-            new_engine = get_engine(target_config, self.config)
-        except Exception as e:
-            yield event.plain_result(f"创建引擎失败: {e}")
+        name = str(target_config.get("instance_name") or target_config.get("__template_key") or "").strip()
+        error = await self._commit_engine_config({"active_engine": name})
+        if error:
+            yield event.plain_result(error)
             return
-
-        if self._engine:
-            await self._engine.close()
-        self._engine = new_engine
-        name = self._engine.instance_name
-        # 同步更新配置中的 active_engine 字段
-        self.config["active_engine"] = name
-        await self._persist_config()
         logger.info(f"[UniversalTTS] 已切换全局引擎: {name}")
         yield event.plain_result(f"已切换全局 TTS 引擎为: {name}")
 
@@ -1214,15 +1186,12 @@ class UniversalTTSPlugin(Star):
         instance_name = (target_config.get("instance_name") or "").strip() or target_config.get("__template_key", "")
 
         # 验证引擎配置有效，成功后直接缓存实例，避免重复构造。
-        try:
-            engine = get_engine(target_config, self.config)
-        except Exception as e:
-            yield event.plain_result(f"创建引擎失败: {e}")
-            return
-        old_engine = self._cached_engines.get(instance_name)
-        if old_engine and old_engine is not engine:
-            await old_engine.close()
-        self._cached_engines[instance_name] = engine
+        if instance_name not in self._cached_engines:
+            try:
+                self._cached_engines[instance_name] = get_engine(target_config, self.config)
+            except Exception as e:
+                yield event.plain_result(f"创建引擎失败: {e}")
+                return
 
         # 保存绑定（引擎实例在首次使用时从 _cached_engines 复用）
         self._session_bindings[session_id] = instance_name
@@ -1275,6 +1244,7 @@ class UniversalTTSPlugin(Star):
             audio_path = self._temp_dir / f"tts_test_{uuid.uuid4().hex}.{fmt}"
             await asyncio.to_thread(audio_path.write_bytes, audio_bytes)
             self._cleanup_temp_files()
+            self._tts_audio_text[str(audio_path)] = text
             # 试听也是该会话真实出过语音，计入活跃（与自动合成同一写入口径）。
             self._record_activity(session_id, engine.instance_name)
             yield event.chain_result(
@@ -1345,11 +1315,11 @@ class UniversalTTSPlugin(Star):
 
         count = len(self._session_bindings)
         # 关闭所有被会话绑定了的缓存引擎
-        for engine in self._cached_engines.values():
-            await engine.close()
+        old = list(self._cached_engines.values())
         self._cached_engines.clear()
         self._session_bindings.clear()
         self._save_bindings()
+        await self._retire_engines(old)
 
         logger.info(f"[UniversalTTS] 已清除全部 {count} 个会话绑定")
         yield event.plain_result(f"已清除全部 {count} 个会话绑定，所有会话将使用全局默认")
@@ -1614,6 +1584,17 @@ class UniversalTTSPlugin(Star):
             raise ValueError(f"未知的引擎模板: {template_key}")
         items = template.get("items") or {}
         existing = existing or {}
+        if existing and existing.get("__template_key") != template_key:
+            raise ValueError("引擎模板已变更，请刷新后重试")
+        changed_service = False
+        for field in ("api_base", "url", "region"):
+            if field in incoming and field in items:
+                old = str(existing.get(field, items[field].get("default")) or "").strip()
+                new = str(incoming[field] or "").strip()
+                changed = old != new if field == "region" else _credential_scope(old) != _credential_scope(new)
+                if changed:
+                    changed_service = True
+                    break
         result: dict = dict(existing)  # 保留模板未声明、但用户手工添加的字段
         for field, spec in items.items():
             if not isinstance(spec, dict):
@@ -1624,6 +1605,8 @@ class UniversalTTSPlugin(Star):
                 submitted = incoming.get(field)
                 # 前端拿到的是脱敏空值：留空表示沿用原值，避免误清空密钥
                 if submitted is None or str(submitted).strip() == "":
+                    if changed_service and existing.get(field):
+                        raise ValueError("服务地址已变更，请为新地址重新填写密钥")
                     result[field] = existing.get(field, default if default is not None else "")
                 else:
                     result[field] = self._coerce_field(submitted, field_type, default)
@@ -1644,6 +1627,8 @@ class UniversalTTSPlugin(Star):
         """把前端传来的 index 规范成合法下标；None/空串表示"新增"。"""
         if value is None or value == "":
             return None
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise ValueError("index 必须是整数")
         try:
             idx = int(value)
         except (TypeError, ValueError):
@@ -1652,56 +1637,88 @@ class UniversalTTSPlugin(Star):
             raise ValueError("index 超出范围")
         return idx
 
-    async def _apply_engines(self, engines: list[dict]) -> None:
-        """写回引擎列表、持久化配置，并重建引擎实例使其立即生效。"""
-        self.config["engines"] = engines
-        await self._persist_config()
-        await self._reload_engine_instances()
+    @staticmethod
+    def _build_default_engine(config: dict) -> TTSEngine | None:
+        engines = [e for e in config.get("engines") or [] if isinstance(e, dict)]
+        active = str(config.get("active_engine") or "").strip()
+        if not config.get("enable", True) or not engines or active == DISABLED_ENGINE:
+            return None
+        target = next((e for e in engines if str(e.get("instance_name") or "").strip() == active), engines[0])
+        return get_engine(target, config)
+
+    @staticmethod
+    async def _close_engine(engine: TTSEngine) -> None:
+        try:
+            await engine.close()
+        except Exception as exc:
+            logger.warning(f"[UniversalTTS] 关闭引擎失败: {exc}")
+
+    async def _retire_engines(self, engines) -> None:
+        for key, engine in {id(e): e for e in engines if e is not None}.items():
+            if engine is self._engine:
+                continue
+            if self._engine_users.get(key):
+                self._retired_engines.add(key)
+            else:
+                await self._close_engine(engine)
+
+    async def _commit_engine_config(
+        self, changes: dict, *, token: str | None = None,
+        remap: tuple[str, str | None] | None = None, bindings: dict | None = None,
+    ) -> str | None:
+        """先构造候选、再保存；成功后一次发布引擎和绑定。失败时保留旧实例。"""
+        expected = token or self._config_token()
+        async with self._engine_change_lock:
+            if changes and expected != self._config_token():
+                return CONFIG_CHANGED
+            original = dict(self.config)
+            try:
+                candidate = self._build_default_engine({**original, **changes})
+            except Exception as exc:
+                return f"创建引擎失败: {exc}"
+            if changes:
+                # AstrBot 只能保存实际配置对象。等待落盘时，会话取引擎仍使用旧配置。
+                self._routing_before_save = original
+                self.config.update(changes)
+                try:
+                    await self._persist_config(strict=True)
+                except (Exception, asyncio.CancelledError) as exc:
+                    for key in changes:
+                        if key in original:
+                            self.config[key] = original[key]
+                        else:
+                            self.config.pop(key, None)
+                    if candidate is not None:
+                        await self._close_engine(candidate)
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    return f"保存配置失败: {exc}"
+                finally:
+                    self._routing_before_save = None
+
+            old = [self._engine, *self._cached_engines.values()]
+            self._engine = candidate
+            self._cached_engines.clear()
+            if bindings is not None:
+                self._session_bindings = bindings
+                self._save_bindings()
+            elif remap and remap[0] != DISABLED_ENGINE:
+                old_name, new_name = remap
+                affected = [sid for sid, name in self._session_bindings.items() if name == old_name]
+                for sid in affected:
+                    if new_name is None:
+                        del self._session_bindings[sid]
+                    else:
+                        self._session_bindings[sid] = new_name
+                if affected:
+                    self._save_bindings()
+        await self._retire_engines(old)
+        return None
 
     async def _reload_engine_instances(self) -> None:
-        """按最新配置重建引擎实例（WebUI 改动后无需重启 AstrBot）。"""
-        stale: list[TTSEngine] = []
-        seen: set[int] = set()
-        candidates = ([self._engine] if self._engine else []) + list(
-            self._cached_engines.values()
-        )
-        for engine in candidates:
-            if engine is not None and id(engine) not in seen:
-                seen.add(id(engine))
-                stale.append(engine)
-        self._engine = None
-        self._cached_engines.clear()
-        for engine in stale:
-            try:
-                await engine.close()
-            except Exception as e:
-                logger.warning(f"[UniversalTTS] 关闭旧引擎实例失败: {e}")
-
-        if not self.config.get("enable", True):
-            return
-        engines_config = [e for e in self._list_engines() if isinstance(e, dict)]
-        if not engines_config:
-            logger.warning("[UniversalTTS] 引擎列表为空，TTS 不会生效")
-            return
-        active_name = str(self.config.get("active_engine") or "").strip()
-        if active_name == DISABLED_ENGINE:
-            return
-        target = None
-        if active_name:
-            for ec in engines_config:
-                if str(ec.get("instance_name") or "").strip() == active_name:
-                    target = ec
-                    break
-        if target is None:
-            target = engines_config[0]
-        try:
-            self._engine = get_engine(target, self.config)
-            logger.info(
-                f"[UniversalTTS] 引擎已重新加载: {self._engine.instance_name} "
-                f"(类型: {target.get('__template_key', '')})"
-            )
-        except Exception as e:
-            logger.error(f"[UniversalTTS] 重建引擎实例失败: {type(e).__name__}: {e}")
+        error = await self._commit_engine_config({})
+        if error:
+            logger.error(f"[UniversalTTS] 重载未生效，保留旧引擎: {error}")
 
     async def web_list_engines(self):
         return json_response(self._build_engines_payload())
@@ -1710,9 +1727,9 @@ class UniversalTTSPlugin(Star):
         payload = await request.json(default={})
         if not isinstance(payload, dict):
             return error_response("请求体必须是 JSON 对象")
-        stale = self._check_config_token(payload)
+        stale = self._check_config_token(payload, required=payload.get("index") is not None)
         if stale:
-            return error_response(stale)
+            return error_response(stale, status_code=409)
         raw = payload.get("engine")
         if not isinstance(raw, dict):
             return error_response("缺少 engine 字段")
@@ -1737,6 +1754,8 @@ class UniversalTTSPlugin(Star):
         name = str(normalized.get("instance_name") or "").strip()
         if not name:
             return error_response("实例名称不能为空")
+        if name == DISABLED_ENGINE:
+            return error_response("实例名称与内置禁音标识冲突")
         for i, ec in enumerate(engines):
             if index is not None and i == index:
                 continue
@@ -1750,14 +1769,16 @@ class UniversalTTSPlugin(Star):
             engines[index] = normalized
 
         active = str(self.config.get("active_engine") or "").strip()
-        if existing is not None and active:
-            old_name = str(existing.get("instance_name") or "").strip()
-            if active == old_name and old_name != name:
-                self.config["active_engine"] = name
-        if not active and engines:
-            self.config["active_engine"] = str(engines[0].get("instance_name") or "").strip()
-
-        await self._apply_engines(engines)
+        changes = {"engines": engines}
+        old_name = str((existing or {}).get("instance_name") or "").strip()
+        remap = (old_name, name) if old_name and old_name != name else None
+        if remap and active == old_name:
+            changes["active_engine"] = name
+        elif not active and engines:
+            changes["active_engine"] = str(engines[0].get("instance_name") or "").strip()
+        error = await self._commit_engine_config(changes, token=payload.get("token"), remap=remap)
+        if error:
+            return error_response(error)
         self._append_history(
             "engines.save",
             f"{'更新' if existing is not None else '新建'}引擎「{name}」({template_key})",
@@ -1790,7 +1811,9 @@ class UniversalTTSPlugin(Star):
             seq += 1
         source["instance_name"] = candidate
         engines.insert(index + 1, source)
-        await self._apply_engines(engines)
+        error = await self._commit_engine_config({"engines": engines}, token=payload.get("token"))
+        if error:
+            return error_response(error)
         self._append_history("engines.clone", f"复制引擎「{base}」为「{candidate}」")
         return json_response(self._build_engines_payload())
 
@@ -1809,16 +1832,14 @@ class UniversalTTSPlugin(Star):
 
         removed = engines.pop(index)
         removed_name = str(removed.get("instance_name") or "").strip()
+        changes = {"engines": engines}
         if str(self.config.get("active_engine") or "").strip() == removed_name:
-            self.config["active_engine"] = (
+            changes["active_engine"] = (
                 str(engines[0].get("instance_name") or "").strip() if engines else ""
             )
-        stale = [sid for sid, bound in self._session_bindings.items() if bound == removed_name]
-        for sid in stale:
-            del self._session_bindings[sid]
-        if stale:
-            self._save_bindings()
-        await self._apply_engines(engines)
+        error = await self._commit_engine_config(changes, token=payload.get("token"), remap=(removed_name, None))
+        if error:
+            return error_response(error)
         self._append_history("engines.delete", f"删除引擎「{removed_name}」")
         return json_response(self._build_engines_payload())
 
@@ -1828,12 +1849,6 @@ class UniversalTTSPlugin(Star):
         if stale:
             return error_response(stale)
         value = str(payload.get("name") or "").strip()
-        if value == DISABLED_ENGINE:
-            self.config["active_engine"] = DISABLED_ENGINE
-            await self._persist_config()
-            await self._reload_engine_instances()
-            self._append_history("engines.activate", "关闭全局 TTS")
-            return json_response(self._build_engines_payload())
         if not value:
             return error_response("缺少 name")
         names = {
@@ -1841,12 +1856,12 @@ class UniversalTTSPlugin(Star):
             for e in self._list_engines()
             if isinstance(e, dict)
         }
-        if value not in names:
+        if value != DISABLED_ENGINE and value not in names:
             return error_response(f"未找到引擎: {value}")
-        self.config["active_engine"] = value
-        await self._persist_config()
-        await self._reload_engine_instances()
-        self._append_history("engines.activate", f"设为默认引擎「{value}」")
+        error = await self._commit_engine_config({"active_engine": value}, token=payload.get("token"))
+        if error:
+            return error_response(error)
+        self._append_history("engines.activate", "关闭全局 TTS" if value == DISABLED_ENGINE else f"设为默认引擎「{value}」")
         return json_response(self._build_engines_payload())
 
     # ------------------------------------------------------------------
@@ -1863,6 +1878,11 @@ class UniversalTTSPlugin(Star):
         中间层直接掐断并返回 524（实测不到 30 秒就会发生），拆成短请求更稳。
         """
         payload = await request.json(default={}) or {}
+        if not isinstance(payload, dict):
+            return error_response("请求体必须是 JSON 对象")
+        stale = self._check_config_token(payload, required=payload.get("index") is not None)
+        if stale:
+            return error_response(stale, status_code=409)
         raw_engines = self._list_engines()
         try:
             index = (
@@ -2018,13 +2038,15 @@ class UniversalTTSPlugin(Star):
             if not isinstance(raw, str) or not raw.strip():
                 continue
             rel = raw.strip()
-            path = self._data_dir / rel
             try:
+                path = resolve_sample(rel, self._data_dir)
                 exists = path.is_file()
                 size = path.stat().st_size if exists else 0
+            except ValueError:
+                continue
             except OSError:
                 exists, size = False, 0
-            file_name = Path(rel).name
+            file_name = path.name
             entries.append(
                 {
                     "path": rel,
@@ -2036,8 +2058,11 @@ class UniversalTTSPlugin(Star):
             )
         return entries
 
+    def _samples_payload(self, **extra) -> dict:
+        return {"samples": self._sample_entries(), "token": self._config_token(), **extra}
+
     async def web_list_samples(self):
-        return json_response({"samples": self._sample_entries()})
+        return json_response(self._samples_payload())
 
     async def web_upload_sample(self):
         try:
@@ -2056,15 +2081,22 @@ class UniversalTTSPlugin(Star):
             allowed = " / ".join(sorted(SAMPLE_EXTS))
             return error_response(f"不支持的格式 {suffix or '(无扩展名)'}，仅支持 {allowed}")
 
-        target_dir = self._data_dir / SAMPLE_REL_DIR
-        target_dir.mkdir(parents=True, exist_ok=True)
         stem = Path(safe).stem[:80] or "sample"
         candidate = f"{stem}{suffix}"
         seq = 2
-        while (target_dir / candidate).exists():
-            candidate = f"{stem}_{seq}{suffix}"
-            seq += 1
-        dest = target_dir / candidate
+        try:
+            while True:
+                dest = resolve_sample(f"{SAMPLE_REL_DIR}/{candidate}", self._data_dir)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    # 留下独占占位，避免两个同名上传同时选中同一路径。
+                    dest.touch(exist_ok=False)
+                    break
+                except FileExistsError:
+                    candidate = f"{stem}_{seq}{suffix}"
+                    seq += 1
+        except (OSError, ValueError) as e:
+            return error_response(f"创建样本文件失败: {e}")
 
         try:
             written = await upload.save(dest, max_bytes=SAMPLE_MAX_BYTES)
@@ -2088,14 +2120,7 @@ class UniversalTTSPlugin(Star):
         await self._reload_engine_instances()
         logger.info(f"[UniversalTTS] 已上传音色样本 {candidate}（{written} 字节）")
         self._append_history("samples.upload", f"上传样本「{candidate}」（{written} 字节）")
-        return json_response(
-            {
-                "samples": self._sample_entries(),
-                "path": rel,
-                "name": candidate,
-                "bytes": written,
-            }
-        )
+        return json_response(self._samples_payload(path=rel, name=candidate, bytes=written))
 
     async def web_delete_sample(self):
         payload = await request.json(default={}) or {}
@@ -2113,7 +2138,11 @@ class UniversalTTSPlugin(Star):
         if rel not in samples:
             return error_response(f"样本不存在: {rel}")
 
-        name = Path(rel).name
+        try:
+            path = resolve_sample(rel, self._data_dir)
+        except ValueError as e:
+            return error_response(str(e))
+        name = path.name
         referenced = [
             str(item.get("instance_name") or "").strip() or "(未命名)"
             for item in self._list_engines()
@@ -2125,17 +2154,17 @@ class UniversalTTSPlugin(Star):
                 "该样本正被以下引擎引用，请先换掉它们的音色样本：" + "、".join(referenced)
             )
 
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as e:
+            return error_response(f"删除样本文件失败: {e}")
         samples.remove(rel)
         self.config["voice_clone_samples"] = samples
         await self._persist_config()
-        try:
-            (self._data_dir / rel).unlink()
-        except OSError as e:
-            logger.warning(f"[UniversalTTS] 删除样本文件失败 {rel}: {e}")
         await self._reload_engine_instances()
         logger.info(f"[UniversalTTS] 已删除音色样本 {name}")
         self._append_history("samples.delete", f"删除样本「{name}」")
-        return json_response({"samples": self._sample_entries()})
+        return json_response(self._samples_payload())
 
     async def web_download_sample(self):
         """下载音色样本文件（视图侧通过 bridge.download 触发）。"""
@@ -2151,10 +2180,13 @@ class UniversalTTSPlugin(Star):
         ]
         if rel not in samples:
             return error_response(f"样本不存在: {rel}")
-        path = self._data_dir / rel
+        try:
+            path = resolve_sample(rel, self._data_dir)
+        except ValueError as e:
+            return error_response(str(e))
         if not path.is_file():
             return error_response("样本文件不存在，可能已被移动或删除")
-        name = Path(rel).name
+        name = path.name
         return file_response(
             path,
             filename=name,
@@ -2188,17 +2220,17 @@ class UniversalTTSPlugin(Star):
         if rel not in samples:
             return error_response(f"样本不存在: {rel}")
 
-        old_name = Path(rel).name
-        source = self._data_dir / rel
+        try:
+            source = resolve_sample(rel, self._data_dir)
+            dest = resolve_sample(f"{SAMPLE_REL_DIR}/{new_name}", self._data_dir)
+        except ValueError as e:
+            return error_response(str(e))
+        old_name = source.name
         if not source.is_file():
             return error_response("样本文件不存在，无法重命名")
 
-        dest = self._data_dir / SAMPLE_REL_DIR / new_name
-        try:
-            if dest.resolve() == source.resolve():
-                return json_response({"samples": self._sample_entries(), "renamed_refs": 0})
-        except OSError:
-            pass
+        if dest == source:
+            return json_response(self._samples_payload(renamed_refs=0))
         if dest.exists():
             return error_response(f"已存在同名样本: {new_name}")
 
@@ -2227,14 +2259,7 @@ class UniversalTTSPlugin(Star):
         self._append_history(
             "samples.rename", f"样本「{old_name}」→「{new_name}」（同步 {renamed} 个引擎）"
         )
-        return json_response(
-            {
-                "samples": self._sample_entries(),
-                "path": new_rel,
-                "name": new_name,
-                "renamed_refs": renamed,
-            }
-        )
+        return json_response(self._samples_payload(path=new_rel, name=new_name, renamed_refs=renamed))
 
     # ------------------------------------------------------------------
     # 全局设置
@@ -2334,10 +2359,9 @@ class UniversalTTSPlugin(Star):
         if not updated:
             return error_response("没有任何有效改动")
 
-        for key, value in updated.items():
-            self.config[key] = value
-        await self._persist_config()
-        await self._reload_engine_instances()
+        error = await self._commit_engine_config(updated, token=payload.get("token"))
+        if error:
+            return error_response(error)
         logger.info(f"[UniversalTTS] 已更新全局设置: {', '.join(sorted(updated))}")
         self._append_history(
             "settings.save", f"更新设置: {', '.join(sorted(updated))}"
@@ -2362,14 +2386,13 @@ class UniversalTTSPlugin(Star):
             return ""
         return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
-    def _check_config_token(self, payload: dict) -> str | None:
+    def _check_config_token(self, payload: dict, *, required: bool = False) -> str | None:
         """校验前端携带的指纹；返回错误信息，或在无需拦截时返回 None。"""
         expected = str((payload or {}).get("token") or "").strip()
         if not expected:
-            # 没有携带指纹（老客户端或非视图调用）不做拦截
-            return None
+            return "缺少配置版本，请刷新页面后重试" if required else None
         if expected != self._config_token():
-            return "配置已被其他方式修改（例如插件配置表单），请刷新页面后重试"
+            return CONFIG_CHANGED
         return None
 
     # ------------------------------------------------------------------
@@ -2644,10 +2667,14 @@ class UniversalTTSPlugin(Star):
             indices = [self._as_index(value, len(engines)) for value in order]
         except ValueError as e:
             return error_response(str(e))
+        if None in indices:
+            return error_response("排序参数缺少引擎下标")
         if len(set(indices)) != len(indices):
             return error_response("排序参数存在重复项")
         reordered = [engines[i] for i in indices]
-        await self._apply_engines(reordered)
+        error = await self._commit_engine_config({"engines": reordered}, token=payload.get("token"))
+        if error:
+            return error_response(error)
         self._append_history("engines.reorder", f"调整 {len(reordered)} 个引擎的顺序")
         return json_response(self._build_engines_payload())
 
@@ -2667,6 +2694,8 @@ class UniversalTTSPlugin(Star):
                 for key in list(item):
                     if self._is_sensitive_field(key):
                         item[key] = ""
+                if "headers" in item:
+                    item["headers"] = _export_headers(item["headers"])
         # 会话绑定不是配置 schema 字段，单独快照进导出文件，迁移时不丢绑定。
         data["session_bindings"] = [
             {"session_id": sid, "engine": name}
@@ -2695,7 +2724,7 @@ class UniversalTTSPlugin(Star):
             return error_response("缺少 config 参数")
 
         # 会话绑定不属于配置 schema，先取出单独处理。
-        incoming_bindings = incoming.pop("session_bindings", None)
+        incoming_bindings = incoming.get("session_bindings")
 
         applied: dict = {}
         for key, spec in self._read_schema().items():
@@ -2720,7 +2749,11 @@ class UniversalTTSPlugin(Star):
                 elif field_type == "file":
                     if not isinstance(value, list):
                         raise ValueError("应为文件列表")
-                    applied[key] = [str(v) for v in value if str(v).strip()]
+                    data_dir = self._data_dir.resolve()
+                    applied[key] = [
+                        resolve_sample(v, data_dir).relative_to(data_dir).as_posix()
+                        for v in value
+                    ]
                 else:
                     applied[key] = self._coerce_setting(
                         value, field_type, spec.get("default")
@@ -2734,15 +2767,16 @@ class UniversalTTSPlugin(Star):
         # 绑定导入：整体替换，引擎名必须在（导入后的）引擎列表或禁音值中。
         # 注意：导入只替换显式绑定；活跃记录是只读视图，不受导入影响。
         imported_bindings = 0
+        new_bindings = None
         if incoming_bindings is not None:
             if not isinstance(incoming_bindings, list):
                 return error_response("session_bindings 应为列表")
             valid_names = {
                 str(item.get("instance_name") or "").strip()
-                for item in (applied.get("engines") or self._list_engines())
+                for item in applied.get("engines", self._list_engines())
                 if isinstance(item, dict)
             } - {""}
-            new_bindings: dict[str, str] = {}
+            new_bindings = {}
             for idx, entry in enumerate(incoming_bindings, 1):
                 if not isinstance(entry, dict):
                     return error_response(f"会话绑定第 {idx} 项不是对象")
@@ -2753,14 +2787,11 @@ class UniversalTTSPlugin(Star):
                 if name != DISABLED_ENGINE and name not in valid_names:
                     return error_response(f"会话绑定第 {idx} 项引用了不存在的引擎: {name}")
                 new_bindings[sid] = name
-            self._session_bindings = new_bindings
-            self._save_bindings()
             imported_bindings = len(new_bindings)
 
-        for key, value in applied.items():
-            self.config[key] = value
-        await self._persist_config()
-        await self._reload_engine_instances()
+        error = await self._commit_engine_config(applied, token=payload.get("token"), bindings=new_bindings)
+        if error:
+            return error_response(error)
         detail = f"导入 {len(applied)} 项配置"
         if incoming_bindings is not None:
             detail += f"，替换 {imported_bindings} 条会话绑定"
@@ -2773,10 +2804,9 @@ class UniversalTTSPlugin(Star):
 
     async def terminate(self):
         """插件卸载时释放引擎资源"""
-        if self._engine:
-            await self._engine.close()
-        for engine in self._cached_engines.values():
-            await engine.close()
+        old = [self._engine, *self._cached_engines.values()]
+        self._engine = None
         self._cached_engines.clear()
+        await self._retire_engines(old)
         self._save_activity(force=True)
         logger.info("[UniversalTTS] 引擎资源已释放")

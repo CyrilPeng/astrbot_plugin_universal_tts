@@ -4,7 +4,6 @@
 支持占位符替换、JSON/form-data 请求体、二进制/JSON 响应解析。
 """
 
-import base64
 import json
 import re
 
@@ -104,7 +103,9 @@ class CustomHTTPEngine(TTSEngine):
                     )
             else:
                 raise RuntimeError(f"JSON 路径 '{path}' 在 '{segment}' 处遇到非容器类型")
-        return current if isinstance(current, str) else str(current)
+        if not isinstance(current, str) or not current:
+            raise RuntimeError(f"JSON 路径 '{path}' 没有返回音频字符串")
+        return current
 
     async def synthesize(self, text: str) -> tuple[bytes, str]:
         client = self._get_client()
@@ -126,25 +127,20 @@ class CustomHTTPEngine(TTSEngine):
             headers.setdefault("Content-Type", "application/json")
             response = await client.post(url, headers=headers, content=body_str.encode("utf-8"))
 
-        if response.status_code >= 400:
-            raise RuntimeError(f"自定义 HTTP 错误 [{response.status_code}]: {response.text[:200]}")
+        encoded = self.response_audio_encoding == "base64"
+        if self.response_type != "json":
+            return self._binary_audio("自定义 HTTP", response, base64_encoded=encoded), self.audio_format
 
-        # 解析响应
-        if self.response_type == "json":
-            try:
-                resp_data = response.json()
-            except (json.JSONDecodeError, ValueError):
-                raise RuntimeError(f"响应非有效 JSON: {response.text[:200]}")
-            if not self.response_audio_path:
-                raise RuntimeError("response_type=json 但未配置 response_audio_path")
-            audio_str = self._extract_json_path(resp_data, self.response_audio_path)
-            if self.response_audio_encoding == "base64":
-                return base64.b64decode(audio_str), self.audio_format
-            return audio_str.encode("utf-8"), self.audio_format
-        else:
-            if self.response_audio_encoding == "base64":
-                return base64.b64decode(response.content), self.audio_format
-            return response.content, self.audio_format
+        self._check_response("自定义 HTTP", response)
+        try:
+            resp_data = response.json()
+        except ValueError as exc:
+            raise RuntimeError(f"响应非有效 JSON: {response.text[:200]}") from exc
+        if not self.response_audio_path:
+            raise RuntimeError("response_type=json 但未配置 response_audio_path")
+        value = self._extract_json_path(resp_data, self.response_audio_path)
+        audio = self._decode_base64_audio("自定义 HTTP", value) if encoded else value.encode("utf-8")
+        return audio, self.audio_format
 
     async def close(self) -> None:
         if self._client and not self._client.is_closed:

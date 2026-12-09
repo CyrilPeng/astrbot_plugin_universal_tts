@@ -32,7 +32,7 @@ async def _submit_and_wait(inst, payload, web, retries=300):
     合成在后台任务里，必须共用同一个事件循环才能推进，所以整体放进一个
     asyncio.run 里跑。
     """
-    web.request.payload = payload
+    web.request.payload = {"token": inst._config_token(), **payload}
     started = await inst.web_test_engine()
     if not started.get("__ok__"):
         return started
@@ -140,7 +140,7 @@ def _json_response(data):
 
 
 def _error_response(message, status_code=400):
-    return {"__ok__": False, "error": message}
+    return {"__ok__": False, "error": message, "status_code": status_code}
 
 
 def _file_response(path, filename=None, content_type=None, headers=None):
@@ -208,6 +208,7 @@ def _load_plugin_module():
     sys.modules[PKG] = pkg
 
     engines = types.ModuleType(f"{PKG}.engines")
+    engines.__path__ = [str(PLUGIN_DIR / "engines")]
 
     class TTSEngine:
         def __init__(self, cfg, plugin_config=None):
@@ -468,6 +469,7 @@ def main():
                     "__template_key": "mimo_v2_5_voiceclone",
                     "instance_name": "紫苏九月",
                     "api_base": "https://draft.example/v1",
+                    "api_key": "draft-fixture-key",
                     "voice_sample_name": "draft.wav",
                 },
             },
@@ -1346,7 +1348,7 @@ def main():
           _prefix(singing=True, text="(唱歌)原谅我这一生") == "(唱歌)原谅我这一生")
     check("文本自带英文标签不重复", _prefix(singing=True, text="[sing]la la") == "[sing]la la")
     check("唱歌+风格+自带标签不叠唱歌",
-          _prefix(style="温柔", singing=True, text="(唱歌)词") == "(温柔)(唱歌)词",
+          _prefix(style="温柔", singing=True, text="(唱歌)词") == "(唱歌)(温柔)词",
           _prefix(style="温柔", singing=True, text="(唱歌)词"))
     e = V25({"api_key": "k", "style_prompt": "用温柔的语气", "singing_mode": True})
     payload = e._build_payload("文本")

@@ -6,6 +6,8 @@ from pathlib import Path
 
 import httpx
 
+from .sample_paths import resolve_sample
+
 
 class TTSEngine(ABC):
     """所有 TTS 引擎的抽象基类"""
@@ -26,9 +28,34 @@ class TTSEngine(ABC):
 
     def _check_response(self, provider: str, response: httpx.Response) -> None:
         """检查 HTTP 响应，错误时抛出详细异常"""
-        if response.status_code >= 400:
+        if not 200 <= response.status_code < 300:
             detail = response.text[:300]
             raise RuntimeError(f"{provider} TTS 错误 [{response.status_code}]: {detail}")
+
+    @staticmethod
+    def _decode_base64_audio(provider: str, value: str | bytes) -> bytes:
+        try:
+            encoded = value.encode("ascii") if isinstance(value, str) else value
+            audio = base64.b64decode(b"".join(encoded.split()), validate=True)
+        except ValueError as exc:
+            raise RuntimeError(f"{provider} TTS 返回了无效的 base64 音频") from exc
+        if not audio:
+            raise RuntimeError(f"{provider} TTS 返回了空音频")
+        return audio
+
+    def _binary_audio(self, provider: str, response: httpx.Response, *, base64_encoded: bool = False) -> bytes:
+        """原始音频端点：接受音频流和通用二进制，但不把空响应或错误页写成音频。"""
+        self._check_response(provider, response)
+        body = response.content
+        if not body:
+            raise RuntimeError(f"{provider} TTS 返回了空音频")
+        mime = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        plain_base64 = base64_encoded and mime == "text/plain"
+        if ((mime.startswith("text/") and not plain_base64) or mime in {"application/json", "application/xml"}
+                or mime.endswith(("+json", "+xml"))
+                or body[:64].lstrip().lower().startswith((b"<!doctype html", b"<html"))):
+            raise RuntimeError(f"{provider} TTS 返回了非音频内容（{mime or '未知类型'}）")
+        return self._decode_base64_audio(provider, body) if base64_encoded else body
 
     def _resolve_sample_path(self, sample_paths: list[str], sample_name: str = "") -> Path:
         """解析音色样本文件路径（共用逻辑）"""
@@ -39,28 +66,17 @@ class TTSEngine(ABC):
             raw_path = sample_paths[0]
         else:
             raw_path = next(
-                (p for p in sample_paths if Path(p).name == sample_name.strip()),
+                (p for p in sample_paths if isinstance(p, str)
+                 and Path(p.replace("\\", "/")).name == sample_name.strip()),
                 None,
             )
             if raw_path is None:
-                available = ", ".join(Path(p).name for p in sample_paths)
+                available = ", ".join(Path(p.replace("\\", "/")).name for p in sample_paths if isinstance(p, str))
                 raise FileNotFoundError(f"未找到名为 '{sample_name}' 的样本文件。已上传: {available}")
 
-        candidates = [
-            Path(raw_path),
-            Path("data") / "plugin_data" / "astrbot_plugin_universal_tts" / raw_path,
-            Path("data") / raw_path,
-            Path.cwd() / raw_path,
-        ]
-        try:
-            from astrbot.core.utils.astrbot_path import get_astrbot_path
-            candidates.append(Path(get_astrbot_path()) / raw_path)
-        except Exception:
-            pass
-
-        for c in candidates:
-            if c.exists():
-                return c
+        path = resolve_sample(raw_path)
+        if path.is_file():
+            return path
 
         raise FileNotFoundError(f"音色样本文件不存在: {raw_path}，文件可能已被删除，请重新上传。")
 

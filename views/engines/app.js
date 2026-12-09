@@ -22,13 +22,15 @@ const state = {
   helpCommands: [],
   helpSnapshot: null,
   status: null,
-  token: "",
+  engineToken: "",
+  sampleToken: "",
   plugin_enabled: null,
   global_tts_enabled: null,
 };
 
-/** @type {{index: number|null, templateKey: string, draft: object, secrets: Set<string>}|null} */
+/** 编辑版本属于打开时的引擎快照，其他请求刷新列表也不改变它。 */
 let editing = null;
+let sampleRequest = 0;
 
 let fileInput = null;
 let confirmResolve = null;
@@ -142,7 +144,7 @@ function uniqueEngineName(base) {
   return `${clean}${seq}`;
 }
 
-function applyPayload(data) {
+function applyPayload(data, savedEditor = null) {
   if (!data || typeof data !== "object") return;
   state.engines = Array.isArray(data.engines) ? data.engines : [];
   state.active_engine = String(data.active_engine || "");
@@ -158,7 +160,10 @@ function applyPayload(data) {
   if (data.templates && typeof data.templates === "object") {
     state.templates = data.templates;
   }
-  if (data.token) state.token = String(data.token);
+  state.engineToken = String(data.token || "");
+  if (editing && editing !== savedEditor && editing.token !== state.engineToken) {
+    markDraftStale(editing);
+  }
   if (data.status && typeof data.status === "object") state.status = data.status;
   renderList();
   renderSummary();
@@ -176,16 +181,27 @@ function isStaleError(message) {
 }
 
 /** 给写操作带上配置指纹，供后端做双入口冲突检测。 */
-function withToken(payload) {
+function withToken(payload, token = state.engineToken) {
   const body = Object.assign({}, payload || {});
-  if (state.token) body.token = state.token;
+  if (token) body.token = token;
   return body;
 }
 
-async function reportError(error, scope) {
+function markDraftStale(owner) {
+  owner.stale = true;
+  els.btnSave.disabled = els.btnPreview.disabled = true;
+  setEditorError(t("draft_stale", "配置已变更，草稿已保留供对照。请复制需要的内容，关闭后重新打开引擎。"));
+}
+
+async function reportError(error, scope, owner = null) {
   const message = error && error.message ? error.message : String(error);
-  if (isStaleError(message) && scope === "inline") {
-    setEditorError(message);
+  if (scope === "inline") {
+    if (!owner || editing !== owner) return;
+    if (isStaleError(message)) {
+      markDraftStale(owner);
+    } else {
+      setEditorError(message);
+    }
   } else {
     setEditorError("");
     setBanner(message, "error");
@@ -287,7 +303,8 @@ async function waitForPreview(jobId) {
   throw new Error(t("preview_timeout", "试听超时，请稍后重试"));
 }
 
-async function runPreview(payload, button) {
+async function runPreview(payload, button, owner = null) {
+  if (owner && (editing !== owner || owner.stale)) return;
   const original = button.textContent;
   button.disabled = true;
   button.textContent = t("testing", "合成中…");
@@ -300,6 +317,7 @@ async function runPreview(payload, button) {
       throw new Error(t("preview_empty", "试听任务提交失败"));
     }
     const data = await waitForPreview(jobId);
+    if (owner && (editing !== owner || owner.stale)) return;
     if (!data.audio) {
       throw new Error(t("preview_empty", "引擎没有返回音频"));
     }
@@ -330,12 +348,12 @@ async function runPreview(payload, button) {
       "ok",
     );
   } catch (error) {
-    const message = error && error.message ? error.message : String(error);
-    if (editing) setEditorError(message);
-    else setBanner(message, "error");
+    await reportError(error, owner ? "inline" : undefined, owner);
   } finally {
-    button.disabled = false;
-    button.textContent = original;
+    if (!owner || editing === owner) {
+      button.disabled = Boolean(owner && owner.stale);
+      button.textContent = original;
+    }
   }
 }
 
@@ -472,7 +490,7 @@ function renderRow(engine, index) {
   actions.appendChild(downBtn);
 
   const previewBtn = makeButton(t("preview", "试听"), "btn", () => {
-    runPreview({ index }, previewBtn);
+    runPreview(withToken({ index }), previewBtn);
   });
   actions.appendChild(previewBtn);
 
@@ -516,30 +534,48 @@ function openEditor(index) {
     };
   } else {
     const engine = state.engines[index] || {};
-    const draft = JSON.parse(JSON.stringify(engine));
+    const templateKey = engine.__template_key || templateKeys[0];
+    // 老配置可省略字段；编辑器应显示实际默认值，而不是提交空地址。
+    const draft = Object.assign(defaultEngineFor(templateKey), JSON.parse(JSON.stringify(engine)));
     delete draft._secrets;
     editing = {
       index,
-      templateKey: engine.__template_key || templateKeys[0],
+      templateKey,
       draft,
       secrets: new Set(Array.isArray(engine._secrets) ? engine._secrets : []),
     };
   }
 
+  editing.token = state.engineToken;
+  editing.stale = false;
+  els.btnSave.disabled = els.btnPreview.disabled = false;
+  els.btnPreview.textContent = t("preview", "试听");
   setEditorError("");
   renderEditor();
   els.editor.showModal();
-  loadSamples();
+  loadSamples(editing);
 }
 
-async function loadSamples() {
+function applySamples(data) {
+  state.samples = Array.isArray(data.samples) ? data.samples : [];
+  state.sampleToken = String(data.token || "");
+  sampleRequest += 1;
+}
+
+async function loadSamples(owner = null) {
+  const seq = ++sampleRequest;
   try {
     const data = await bridge.apiGet("samples");
-    state.samples = Array.isArray(data.samples) ? data.samples : [];
+    if (seq !== sampleRequest) return;
+    applySamples(data);
+    if (owner && editing === owner) {
+      const select = els.fields.querySelector('[name="voice_sample_name"]');
+      if (select) fillSampleOptions(select, select.value);
+    }
   } catch (error) {
-    state.samples = [];
+    // 请求失败时保留原选项和正在输入的表单；不重建控件。
+    if (!owner && seq === sampleRequest) setBanner(String(error.message || error), "error");
   }
-  if (editing) renderEditor();
 }
 
 function renderEditor() {
@@ -648,7 +684,20 @@ function renderSampleField(key, spec, value) {
 
   const select = document.createElement("select");
   select.name = key;
+  fillSampleOptions(select, value);
+  row.appendChild(select);
+  wrap.appendChild(row);
 
+  const hint = document.createElement("span");
+  hint.className = "field-hint";
+  hint.textContent =
+    spec.hint || t("sample_hint", "样本文件请在「音色样本」页上传、下载、重命名或删除。");
+  wrap.appendChild(hint);
+  return wrap;
+}
+
+function fillSampleOptions(select, value) {
+  select.replaceChildren();
   const emptyOption = document.createElement("option");
   emptyOption.value = "";
   emptyOption.textContent = t("sample_default", "（自动使用第一个样本）");
@@ -675,16 +724,7 @@ function renderSampleField(key, spec, value) {
     option.selected = true;
     select.appendChild(option);
   }
-  row.appendChild(select);
-  wrap.appendChild(row);
-
-  const hint = document.createElement("span");
-  hint.className = "field-hint";
-  hint.textContent =
-    spec.hint || t("sample_hint", "样本文件请在「音色样本」页上传、下载、重命名或删除。");
-  wrap.appendChild(hint);
-
-  return wrap;
+  select.value = current;
 }
 
 function pickFile(onPicked, accept) {
@@ -714,8 +754,9 @@ async function uploadSampleFile(file) {
   setBanner(t("uploading", "上传中…"), "info");
   try {
     const data = await bridge.upload("samples/upload", file);
-    state.samples = Array.isArray(data.samples) ? data.samples : state.samples;
+    applySamples(data);
     renderSamples();
+    await loadEngines();
     setBanner(t("sample_uploaded", "已上传样本 {name}", { name: data.name }), "ok");
   } catch (error) {
     setBanner(error && error.message ? error.message : String(error), "error");
@@ -742,9 +783,9 @@ async function renameSample(sample, rawName) {
   try {
     const data = await bridge.apiPost(
       "samples/rename",
-      withToken({ path: sample.path, new_name: next }),
+      withToken({ path: sample.path, new_name: next }, state.sampleToken),
     );
-    state.samples = Array.isArray(data.samples) ? data.samples : state.samples;
+    applySamples(data);
     renamingPath = null;
     renderSamples();
     const refs = Number(data.renamed_refs || 0);
@@ -764,6 +805,7 @@ async function renameSample(sample, rawName) {
 }
 
 async function deleteSampleEntry(sample) {
+  const token = state.sampleToken;
   const ok = await askConfirm(
     t("sample_confirm_delete", "确定删除样本「{name}」？", { name: sample.name }),
     t("delete", "删除"),
@@ -772,9 +814,9 @@ async function deleteSampleEntry(sample) {
   try {
     const data = await bridge.apiPost(
       "samples/delete",
-      withToken({ path: sample.path }),
+      withToken({ path: sample.path }, token),
     );
-    state.samples = Array.isArray(data.samples) ? data.samples : [];
+    applySamples(data);
     renderSamples();
     setBanner(t("sample_deleted", "已删除样本 {name}", { name: sample.name }), "ok");
     await loadEngines();
@@ -836,7 +878,6 @@ function validateDraft(engine) {
 /* ------------------------------------------------------------------ */
 
 async function loadEngines() {
-  setBanner("");
   try {
     const data = await bridge.apiGet("engines");
     applyPayload(data);
@@ -885,6 +926,7 @@ async function cloneEngine(index) {
 }
 
 async function deleteEngine(index) {
+  const token = state.engineToken;
   const name = engineName(state.engines[index]) || t("unnamed", "（未命名）");
   const ok = await askConfirm(
     t("confirm_delete", "确定删除引擎「{name}」？此操作不可撤销。", { name }),
@@ -893,14 +935,15 @@ async function deleteEngine(index) {
   if (!ok) return;
   setBanner("");
   try {
-    applyPayload(await bridge.apiPost("engines/delete", withToken({ index })));
+    applyPayload(await bridge.apiPost("engines/delete", withToken({ index }, token)));
   } catch (error) {
     await reportError(error);
   }
 }
 
 async function saveEditor() {
-  if (!editing) return;
+  const owner = editing;
+  if (!owner || owner.stale) return;
   const engine = collectDraft();
 
   const problem = validateDraft(engine);
@@ -915,14 +958,14 @@ async function saveEditor() {
   setEditorError("");
   els.btnSave.disabled = true;
   try {
-    const data = await bridge.apiPost("engines/save", withToken(payload));
-    applyPayload(data);
-    els.editor.close();
+    const data = await bridge.apiPost("engines/save", withToken(payload, owner.token));
+    applyPayload(data, owner);
+    if (editing === owner) els.editor.close();
     setBanner(t("saved", "已保存"), "ok");
   } catch (error) {
-    await reportError(error, "inline");
+    await reportError(error, "inline", owner);
   } finally {
-    els.btnSave.disabled = false;
+    if (editing === owner) els.btnSave.disabled = owner.stale;
   }
 }
 
@@ -1000,7 +1043,6 @@ async function loadBindings() {
     state.bindingEngines = Array.isArray(data.engines) ? data.engines : [];
     if (typeof data.active_engine === "string") state.activeEngine = data.active_engine;
     if (data.disabled_engine) state.disabled_engine = data.disabled_engine;
-    if (data.token) state.token = String(data.token);
     renderBindings();
   } catch (error) {
     await reportError(error);
@@ -1304,7 +1346,6 @@ function applyBindingsPayload(data) {
   if (Array.isArray(data.engines)) state.bindingEngines = data.engines;
   if (typeof data.active_engine === "string") state.activeEngine = data.active_engine;
   if (data.disabled_engine) state.disabled_engine = data.disabled_engine;
-  if (data.token) state.token = String(data.token);
   renderBindings();
 }
 
@@ -1452,7 +1493,6 @@ async function importConfig(file) {
   try {
     const data = await bridge.apiPost("config/import", { config });
     state.settings = data;
-    if (data.token) state.token = String(data.token);
     renderSettings();
     const applied = Array.isArray(data.imported) ? data.imported.length : 0;
     let okMsg = t("import_ok", "已导入 {count} 项配置", { count: applied });
@@ -1846,7 +1886,6 @@ async function loadSettings() {
   try {
     const data = await bridge.apiGet("settings");
     state.settings = data;
-    if (data && data.token) state.token = String(data.token);
     renderSettings();
   } catch (error) {
     setBanner(error && error.message ? error.message : String(error), "error");
@@ -1937,9 +1976,8 @@ async function saveSettings() {
   const original = els.btnSaveSettings.textContent;
   els.btnSaveSettings.textContent = t("saving", "保存中…");
   try {
-    const data = await bridge.apiPost("settings/save", withToken({ values }));
+    const data = await bridge.apiPost("settings/save", withToken({ values }, state.settings.token));
     state.settings = data;
-    if (data.token) state.token = String(data.token);
     renderSettings();
     setBanner(t("settings_saved", "设置已保存并即时生效"), "ok");
     await loadEngines();
@@ -1958,10 +1996,12 @@ function bindEvents() {
   els.btnClose.addEventListener("click", () => els.editor.close());
   els.btnSave.addEventListener("click", saveEditor);
   els.btnPreview.addEventListener("click", () => {
+    if (!editing || editing.stale) return;
     const payload = { engine: collectDraft() };
-    if (editing && editing.index !== null) payload.index = editing.index;
-    runPreview(payload, els.btnPreview);
+    if (editing.index !== null) payload.index = editing.index;
+    runPreview(withToken(payload, editing.token), els.btnPreview, editing);
   });
+  els.editor.addEventListener("close", () => { if (!els.editor.open) editing = null; });
   els.templateSelect.addEventListener("change", () => {
     if (!editing) return;
     editing.templateKey = els.templateSelect.value;

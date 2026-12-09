@@ -12,6 +12,7 @@ _STYLE_SPLIT_RE = re.compile(r"[,，、;；\s]+")
 
 #: 在风格里写这些词等同于开启唱歌模式。
 _SINGING_WORDS = {"唱歌", "sing", "singing"}
+_SINGING_TAG = re.compile(r"^\s*[(\[（]\s*(?:唱歌|sing|singing)\s*[)\]）]", re.IGNORECASE)
 
 
 class MiMoV25Engine(TTSEngine):
@@ -48,13 +49,6 @@ class MiMoV25Engine(TTSEngine):
             self._client = httpx.AsyncClient(timeout=self.timeout)
         return self._client
 
-    @staticmethod
-    def _has_singing_tag(text: str) -> bool:
-        """文本是否已自带 (唱歌)/(sing)/(singing) 标签，避免重复叠加。"""
-        return bool(
-            re.match(r"^\s*[(\[（]\s*(?:唱歌|sing|singing)\s*[)\]）]", text or "", re.IGNORECASE)
-        )
-
     @classmethod
     def _split_styles(cls, raw: str) -> list[str]:
         """把用户输入的风格拆成词：兼容中英文逗号、顿号、分号与空白，去重保序。"""
@@ -78,7 +72,7 @@ class MiMoV25Engine(TTSEngine):
         所以唱歌标签必须独占最前的一个括号，风格标签另起一个括号紧随其后。
         用户只需在「风格」里用逗号分隔（如「温柔，慵懒」），括号由这里生成。
         """
-        text_has_singing = self._has_singing_tag(text)
+        tag = _SINGING_TAG.match(text)
         styles: list[str] = []
         singing = self.singing_mode
         for token in self._split_styles(self.style):
@@ -87,10 +81,10 @@ class MiMoV25Engine(TTSEngine):
                 singing = True
             else:
                 styles.append(token)
-        if text_has_singing:
-            # 文本已自带唱歌标签，视为用户自行控制，不重复追加唱歌标签。
-            singing = False
-        prefix = "(唱歌)" if singing else ""
+        if tag:
+            prefix, text = tag.group().lstrip(), text[tag.end():]
+        else:
+            prefix = "(唱歌)" if singing else ""
         if styles:
             prefix += "(" + " ".join(styles) + ")"
         return prefix + text

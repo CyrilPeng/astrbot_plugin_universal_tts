@@ -1,16 +1,8 @@
-"""阿里云百炼 CosyVoice TTS 引擎
+"""阿里云百炼的 HTTP 兼容适配器。
 
-基于阿里云百炼 DashScope 兼容接口：
-- CosyVoice 模型仅支持 WebSocket 连接
-- 本引擎使用 DashScope OpenAI 兼容接口（/v1/services/aigc/text-generation/generation）
-- 鉴权: Authorization: Bearer <api_key>
-- 响应: JSON，output.audio 字段为 base64 编码的音频
-
-注意：阿里云百炼 CosyVoice 官方推荐使用 WebSocket SDK，
-本引擎使用 HTTP 兼容接口以保持统一架构。
+向配置地址的 /audio/speech 发送带 Bearer 鉴权的请求，期望直接返回音频字节。
+只提供 WebSocket 或 JSON 包装音频的端点不适用此适配器。
 """
-
-import base64
 
 import httpx
 
@@ -62,14 +54,7 @@ class AliyunEngine(TTSEngine):
 
         response = await client.post(url, headers=headers, json=payload)
 
-        if response.status_code >= 400:
-            body_text = response.text[:200]
-            raise RuntimeError(
-                f"阿里云百炼 TTS 错误 [{response.status_code}]: {body_text}"
-            )
-
-        # 阿里云百炼 OpenAI 兼容接口直接返回音频二进制流
-        return response.content, self.audio_format
+        return self._binary_audio("阿里云百炼", response), self.audio_format
 
     async def close(self) -> None:
         if self._client and not self._client.is_closed:

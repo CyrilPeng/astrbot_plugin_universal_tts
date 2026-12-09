@@ -569,6 +569,7 @@
           "headers": {
             "description": "请求头（每行 Key: Value）",
             "type": "text",
+            "hint": "鉴权值建议使用 ${API_KEY} 占位符。默认导出会移除直接写入请求头的密钥；完整备份请勾选「含密钥」。",
             "default": "Authorization: Bearer ${API_KEY}\nContent-Type: application/json"
           },
           "body_template": {

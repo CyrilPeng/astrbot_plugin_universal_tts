@@ -50,10 +50,7 @@ class OpenAICompatEngine(TTSEngine):
         }
 
         response = await client.post(url, headers=headers, json=payload)
-        self._check_response("OpenAI 兼容", response)
-
-        # OpenAI TTS 直接返回音频二进制流
-        return response.content, self.audio_format
+        return self._binary_audio("OpenAI 兼容", response), self.audio_format
 
     async def close(self) -> None:
         if self._client and not self._client.is_closed:

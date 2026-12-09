@@ -6,6 +6,7 @@
       "new": "New engine",
       "new_title": "New engine",
       "edit_title": "Edit engine",
+      "draft_stale": "The configuration changed. Your draft is still here for comparison. Copy what you need, then close and reopen the engine.",
       "save": "Save",
       "cancel": "Cancel",
       "edit": "Edit",
