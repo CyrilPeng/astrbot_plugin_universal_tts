@@ -32,8 +32,8 @@ try:
 except Exception:  # pragma: no cover - 旧版本 AstrBot
     ResultContentType = None
 
-# WebUI（插件可视化视图）后端 API 依赖 AstrBot >= 4.25.0。
-# 导入失败时静默降级：旧版本会忽略 views/ 目录，插件其余功能完全不受影响。
+# 管理页需要宿主的 Plugin Views 和 astrbot.api.web；仅检查版本号不足以判断支持情况。
+# 缺少该模块时跳过管理页路由，核心语音与聊天指令仍可用。
 try:
     from astrbot.api.web import error_response, json_response, request
 except Exception:  # pragma: no cover - 旧版本 AstrBot
@@ -336,7 +336,7 @@ def _read_plugin_version(fallback: str = "0.0.0") -> str:
     "astrbot_plugin_universal_tts",
     "某不科学的高数",
     "通用 TTS 插件，支持多引擎切换，通过钩子拦截实现 TTS",
-    _read_plugin_version("1.4.5"),
+    _read_plugin_version("1.4.6"),
 )
 class UniversalTTSPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):

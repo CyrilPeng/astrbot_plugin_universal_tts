@@ -8,7 +8,7 @@
 
 [![AstrBot](https://img.shields.io/badge/AstrBot-Plugin-blue?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-green?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-1.4.5-orange?style=flat-square)]()
+[![Version](https://img.shields.io/badge/Version-1.4.6-orange?style=flat-square)](https://github.com/CyrilPeng/astrbot_plugin_universal_tts/releases/tag/v1.4.6)
 [![CI](https://github.com/CyrilPeng/astrbot_plugin_universal_tts/actions/workflows/ci.yml/badge.svg)](https://github.com/CyrilPeng/astrbot_plugin_universal_tts/actions/workflows/ci.yml)
 
 一个为 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 打造的通用语音合成插件。
@@ -86,7 +86,7 @@ https://github.com/CyrilPeng/astrbot_plugin_universal_tts
 
 **前置条件**
 
-1. **AstrBot `>= 4.25.0`** — WebUI 管理页依赖插件 Web API `register_web_api`；低于该版本会缺少管理页（引用还原另需 `on_waiting_llm_request`，4.11.0+）。
+1. **AstrBot `>= 4.25.0`**。语音合成和聊天指令可独立使用。内置管理页还需要宿主支持 Plugin Views，并提供 `register_web_api` 和 `astrbot.api.web`。官方 PyPI 的 4.25.0 和 4.25.6 缺少该模块；这两个版本请使用原生插件配置表单和聊天指令。
 2. **开启 AstrBot 的全局 TTS** — 路径：配置 → 服务提供商 → TTS。插件依赖该开关判断是否接管，关闭时保持文本输出。
 3. **机器人平台在支持列表内** — 见[平台支持](#platforms)。
 
@@ -94,9 +94,9 @@ https://github.com/CyrilPeng/astrbot_plugin_universal_tts
 ## ⚡ 快速上手
 
 1. 进入插件配置页，在「TTS 引擎配置列表」中新建引擎，填好服务地址与密钥。
-2. 在引擎列表点「设为默认」，让它接管全部会话。
+2. 在引擎列表点「设为默认」，或发送 `/tts_switch 实例名`。没有单独绑定的会话会使用这个引擎。
 3. 发送 `/tts_test`，或在群里正常对话，确认能收到语音。
-4. 需要给某个群单独换音色时，到「会话绑定」页指定即可。
+4. 需要给某个群单独换音色时，在该群发送 `/tts_bind 实例名`，或到「会话绑定」页指定。
 
 <a id="commands"></a>
 ## 🎮 指令参考
